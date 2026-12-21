@@ -1,7 +1,7 @@
 /**
  * UploadVid – FFmpeg process server (Render)
- * POST /process  multipart: video (file) + edit (JSON string)
- * Returns: video/mp4
+ * POST /process  multipart: video + edit (JSON)
+ * צריבה נכונה + קובץ קטן יותר (CRF גבוה יותר, limit bitrate)
  */
 const express = require("express");
 const cors = require("cors");
@@ -16,12 +16,8 @@ const PORT = process.env.PORT || 10000;
 const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 120);
 
 app.use(cors({ origin: true }));
-app.get("/", (_req, res) => {
-  res.type("text").send("UploadVid FFmpeg server OK");
-});
-app.get("/health", (_req, res) => {
-  res.json({ ok: true, ffmpeg: true });
-});
+app.get("/", (_req, res) => res.type("text").send("UploadVid FFmpeg server OK"));
+app.get("/health", (_req, res) => res.json({ ok: true, ffmpeg: true }));
 
 const upload = multer({
   dest: path.join(os.tmpdir(), "uploadvid-in"),
@@ -43,8 +39,8 @@ function escapeDrawtext(s) {
     .replace(/\\/g, "\\\\")
     .replace(/:/g, "\\:")
     .replace(/'/g, "\\'")
-    .replace(/\n/g, " ")
-    .replace(/\r/g, " ");
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "");
 }
 
 function itemText(it) {
@@ -53,8 +49,8 @@ function itemText(it) {
 }
 
 function buildFilter(edit) {
-  // שמירת יחס תמונה – הקטנה רק אם גדול מ-1080p, בלי pad שחור
-  const scale = "scale='if(gt(iw,1080),1080,iw)':'if(gt(ih,1920),1920,ih)':force_original_aspect_ratio=decrease";
+  // מקסימום 1080 רוחב, בלי pad שחור
+  const scale = "scale='min(1080,iw)':'-2'";
   const parts = [scale];
 
   const items = (edit && Array.isArray(edit.items)) ? edit.items : [];
@@ -64,31 +60,29 @@ function buildFilter(edit) {
     const text = escapeDrawtext(itemText(it));
     if (!text) return;
 
-    // העורך שומר x,y באחוזים 0–100
-    let x = it.x;
-    let y = it.y;
-    if (typeof x === "number") {
-      if (x >= 0 && x <= 1) x = `(w*${x}-text_w/2)`;
-      else if (x > 1 && x <= 100) x = `(w*${x}/100-text_w/2)`;
-      else x = `${Math.round(x)}`;
-    } else x = "(w-text_w)/2";
+    // x,y באחוזים 0–100 מהעורך (מרכז הטקסט)
+    let xExpr, yExpr;
+    const xv = Number(it.x);
+    const yv = Number(it.y);
+    if (!isNaN(xv) && xv >= 0 && xv <= 100) xExpr = `(w*${xv}/100)-(text_w/2)`;
+    else if (!isNaN(xv) && xv >= 0 && xv <= 1) xExpr = `(w*${xv})-(text_w/2)`;
+    else xExpr = "(w-text_w)/2";
 
-    if (typeof y === "number") {
-      if (y >= 0 && y <= 1) y = `(h*${y}-text_h/2)`;
-      else if (y > 1 && y <= 100) y = `(h*${y}/100-text_h/2)`;
-      else y = `${Math.round(y)}`;
-    } else y = "(h*0.75)";
+    if (!isNaN(yv) && yv >= 0 && yv <= 100) yExpr = `(h*${yv}/100)-(text_h/2)`;
+    else if (!isNaN(yv) && yv >= 0 && yv <= 1) yExpr = `(h*${yv})-(text_h/2)`;
+    else yExpr = "(h*0.5)-(text_h/2)";
 
-    // s בעורך הוא ~cqw (למשל 9–22) → המרה לגודל פיקסלים סביר
-    let size = Number(it.size || it.fontSize || it.s || 36) || 36;
-    if (size > 0 && size <= 40) size = Math.round(size * 5.5); // ~9cqw → ~50px
-    size = Math.max(18, Math.min(120, size));
+    // s בעורך ~9–22 cqw → פיקסלים
+    let size = Number(it.s || it.size || it.fontSize || 18) || 18;
+    if (size <= 40) size = Math.round(size * 6);
+    size = Math.max(24, Math.min(110, size));
 
     let color = String(it.c || it.color || edit.textColor || "white");
     color = color.replace(/[^#a-zA-Z0-9(),.%]/g, "") || "white";
 
+    // בלי box שחור – רק צל קל לקריאות
     parts.push(
-      `drawtext=fontfile=${font}:text='${text}':fontsize=${size}:fontcolor=${color}:x=${x}:y=${y}:box=1:boxcolor=black@0.35:boxborderw=10`
+      `drawtext=fontfile=${font}:text='${text}':fontsize=${size}:fontcolor=${color}:x=${xExpr}:y=${yExpr}:shadowcolor=black@0.7:shadowx=2:shadowy=2`
     );
   });
 
@@ -110,9 +104,7 @@ function runFfmpeg(args) {
 
 app.post("/process", upload.single("video"), async (req, res) => {
   const inFile = req.file && req.file.path;
-  if (!inFile) {
-    return res.status(400).json({ error: "missing video file field 'video'" });
-  }
+  if (!inFile) return res.status(400).json({ error: "missing video file field 'video'" });
 
   let edit = {};
   try {
@@ -126,17 +118,19 @@ app.post("/process", upload.single("video"), async (req, res) => {
   const outFile = path.join(os.tmpdir(), "uploadvid-out", `out_${Date.now()}.mp4`);
   const vf = buildFilter(edit);
 
+  // CRF 28 + maxrate → קובץ קטן יותר מ-ultrafast+crf23 (שניפח ל-45MB)
   const args = [
     "-y",
     "-i", inFile,
     "-vf", vf,
     "-c:v", "libx264",
-    "-preset", "ultrafast",
-    "-threads", "0",
-    "-crf", "23",
+    "-preset", "veryfast",
+    "-crf", "28",
+    "-maxrate", "2500k",
+    "-bufsize", "5000k",
     "-pix_fmt", "yuv420p",
     "-c:a", "aac",
-    "-b:a", "128k",
+    "-b:a", "96k",
     "-movflags", "+faststart",
     outFile
   ];
@@ -147,14 +141,8 @@ app.post("/process", upload.single("video"), async (req, res) => {
     res.setHeader("Content-Disposition", 'attachment; filename="processed.mp4"');
     const stream = fs.createReadStream(outFile);
     stream.pipe(res);
-    stream.on("close", () => {
-      safeUnlink(inFile);
-      safeUnlink(outFile);
-    });
-    stream.on("error", () => {
-      safeUnlink(inFile);
-      safeUnlink(outFile);
-    });
+    stream.on("close", () => { safeUnlink(inFile); safeUnlink(outFile); });
+    stream.on("error", () => { safeUnlink(inFile); safeUnlink(outFile); });
   } catch (e) {
     console.error(e);
     safeUnlink(inFile);
@@ -163,6 +151,4 @@ app.post("/process", upload.single("video"), async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log("UploadVid FFmpeg server on :" + PORT);
-});
+app.listen(PORT, () => console.log("UploadVid FFmpeg server on :" + PORT));
