@@ -47,36 +47,51 @@ function escapeDrawtext(s) {
     .replace(/\r/g, " ");
 }
 
+function itemText(it) {
+  if (!it) return "";
+  return String(it.t != null ? it.t : (it.text != null ? it.text : (it.content || ""))).trim();
+}
+
 function buildFilter(edit) {
-  // רק הקטנה אם גדול מ-1080p – בלי pad (בלי פסים שחורים), שומר יחס תמונה
+  // שמירת יחס תמונה – הקטנה רק אם גדול מ-1080p, בלי pad שחור
   const scale = "scale='if(gt(iw,1080),1080,iw)':'if(gt(ih,1920),1920,ih)':force_original_aspect_ratio=decrease";
   const parts = [scale];
 
   const items = (edit && Array.isArray(edit.items)) ? edit.items : [];
   const font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 
-  items.slice(0, 12).forEach((it, i) => {
-    if (!it || it.type && it.type !== "text") {
-      // allow plain text items without type
-      if (!it || (it.text == null && it.content == null)) return;
-    }
-    const text = escapeDrawtext(it.text != null ? it.text : (it.content || ""));
-    if (!text.trim()) return;
-    // positions: x/y as 0..1 fractions or pixels
+  items.slice(0, 12).forEach((it) => {
+    const text = escapeDrawtext(itemText(it));
+    if (!text) return;
+
+    // העורך שומר x,y באחוזים 0–100
     let x = it.x;
     let y = it.y;
-    if (typeof x === "number" && x >= 0 && x <= 1) x = `(w*${x})`;
-    else if (typeof x !== "number") x = "(w-text_w)/2";
-    if (typeof y === "number" && y >= 0 && y <= 1) y = `(h*${y})`;
-    else if (typeof y !== "number") y = `(h*0.75)`;
-    const size = Math.max(16, Math.min(96, Number(it.size || it.fontSize || edit.textSize || 36) || 36));
-    const color = String(it.color || edit.textColor || "white").replace(/[^#a-zA-Z0-9(),.%]/g, "") || "white";
+    if (typeof x === "number") {
+      if (x >= 0 && x <= 1) x = `(w*${x}-text_w/2)`;
+      else if (x > 1 && x <= 100) x = `(w*${x}/100-text_w/2)`;
+      else x = `${Math.round(x)}`;
+    } else x = "(w-text_w)/2";
+
+    if (typeof y === "number") {
+      if (y >= 0 && y <= 1) y = `(h*${y}-text_h/2)`;
+      else if (y > 1 && y <= 100) y = `(h*${y}/100-text_h/2)`;
+      else y = `${Math.round(y)}`;
+    } else y = "(h*0.75)";
+
+    // s בעורך הוא ~cqw (למשל 9–22) → המרה לגודל פיקסלים סביר
+    let size = Number(it.size || it.fontSize || it.s || 36) || 36;
+    if (size > 0 && size <= 40) size = Math.round(size * 5.5); // ~9cqw → ~50px
+    size = Math.max(18, Math.min(120, size));
+
+    let color = String(it.c || it.color || edit.textColor || "white");
+    color = color.replace(/[^#a-zA-Z0-9(),.%]/g, "") || "white";
+
     parts.push(
-      `drawtext=fontfile=${font}:text='${text}':fontsize=${size}:fontcolor=${color}:x=${x}:y=${y}:box=1:boxcolor=black@0.25:boxborderw=8`
+      `drawtext=fontfile=${font}:text='${text}':fontsize=${size}:fontcolor=${color}:x=${x}:y=${y}:box=1:boxcolor=black@0.35:boxborderw=10`
     );
   });
 
-  // simple global filter string from editor (optional brightness etc. skipped for stability)
   return parts.join(",");
 }
 
@@ -111,7 +126,6 @@ app.post("/process", upload.single("video"), async (req, res) => {
   const outFile = path.join(os.tmpdir(), "uploadvid-out", `out_${Date.now()}.mp4`);
   const vf = buildFilter(edit);
 
-  // H.264 MP4, 1080p-ish, good quality (~CRF 20)
   const args = [
     "-y",
     "-i", inFile,
