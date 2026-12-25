@@ -13,11 +13,12 @@ const { spawn } = require("child_process");
 
 const app = express();
 const PORT = process.env.PORT || 10000;
-const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 120);
+const MAX_MB = Number(process.env.MAX_UPLOAD_MB || 200);
+const FFMPEG_TIMEOUT_MS = Number(process.env.FFMPEG_TIMEOUT_MS || 7 * 60 * 1000);
 
 app.use(cors({ origin: true }));
 app.get("/", (_req, res) => res.type("text").send("UploadVid FFmpeg server OK"));
-app.get("/health", (_req, res) => res.json({ ok: true, ffmpeg: true }));
+app.get("/health", (_req, res) => res.json({ ok: true, ffmpeg: true, maxMb: MAX_MB, version: 2 }));
 
 const upload = multer({
   dest: path.join(os.tmpdir(), "uploadvid-in"),
@@ -92,10 +93,16 @@ function buildFilter(edit) {
 function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
     const p = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+    const killTimer = setTimeout(() => {
+      try { p.kill("SIGKILL"); } catch (_) {}
+      reject(new Error("ffmpeg timeout"));
+    }, FFMPEG_TIMEOUT_MS);
+    p.on("error", (e) => { clearTimeout(killTimer); reject(e); });
     let err = "";
     p.stderr.on("data", (d) => { err += d.toString(); });
     p.on("error", reject);
     p.on("close", (code) => {
+      clearTimeout(killTimer);
       if (code === 0) resolve();
       else reject(new Error(err.slice(-2000) || ("ffmpeg exit " + code)));
     });
@@ -125,12 +132,12 @@ app.post("/process", upload.single("video"), async (req, res) => {
     "-vf", vf,
     "-c:v", "libx264",
     "-preset", "veryfast",
-    "-crf", "28",
-    "-maxrate", "2500k",
-    "-bufsize", "5000k",
+    "-crf", "23",
+    "-maxrate", "4500k",
+    "-bufsize", "9000k",
     "-pix_fmt", "yuv420p",
     "-c:a", "aac",
-    "-b:a", "96k",
+    "-b:a", "128k",
     "-movflags", "+faststart",
     outFile
   ];
